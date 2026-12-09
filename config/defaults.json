@@ -1,0 +1,17 @@
+{
+  "rule_version": "asu-crude-argon-v1",
+  "pressure_scale_kpa": 1.0,
+  "purity_target_pct": 95.0,
+  "learning_rate": 0.05,
+  "decay_rate": 0.02,
+  "clip_norm": 2.5,
+  "tail_z_threshold": 2.5,
+  "outlier_z_limit": 6.0,
+  "choke_purity_floor": 88.0,
+  "tail_damp_factor": 0.35,
+  "min_scale_floor": 1e-6,
+  "late_grace_ms": 5000,
+  "parity_tolerance": 1e-10,
+  "initial_weights": [0.25, -0.40, 0.15],
+  "initial_bias": -0.05
+}

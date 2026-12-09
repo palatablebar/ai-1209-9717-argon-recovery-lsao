@@ -1,0 +1,26 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18406:8000"
+    environment:
+      PYTHONPATH: /app/src
+      ARGON_DB_PATH: /data/argon_col_purity.sqlite3
+      ARGON_CONFIG_PATH: /app/config/defaults.json
+    volumes:
+      - app_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
+volumes:
+  app_data:

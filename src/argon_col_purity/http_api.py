@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .argon_recovery import (
+    RecoveryIdempotencyMismatchError,
+    RecoveryNoHealthySegmentError,
+    RecoveryRequest,
+    RecoveryRequestError,
+)
 from .asu_ckpt_wal import (
+    DistillPolicySnapshot,
     FrozenBatchError,
     IdempotencyMismatchError,
     LedgerError,
@@ -23,6 +30,11 @@ ROUTES_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/argon/state", "summary": "Inspect active policy, model weights, and frozen batches"},
     {"method": "POST", "path": "/api/v1/argon/batches", "summary": "Ingest and reconcile a cryogenic argon tray batch"},
     {"method": "POST", "path": "/api/v1/argon/policies/rollback", "summary": "Rollback policy revision or retract batch"},
+    {"method": "POST", "path": "/api/v1/argon/policies/publish", "summary": "Publish a new distillation rule version (new calibration)"},
+    {"method": "POST", "path": "/api/v1/argon/recovery/plan", "summary": "Health/comparability plan for drift incident recovery (dry-run)"},
+    {"method": "POST", "path": "/api/v1/argon/recovery/execute", "summary": "Isolate wrong batches, book recovery ledger, recompute warnings"},
+    {"method": "GET", "path": "/api/v1/argon/recovery/ledger", "summary": "Inspect recovery incidents, segment verdicts and audit trail"},
+    {"method": "GET", "path": "/api/v1/argon/warnings", "summary": "Fetch corrected nitrogen-choke warnings for a recovery incident"},
     {"method": "GET", "path": "/api/v1/argon/audit", "summary": "Fetch pre/post parity reconciliation audit trail"},
 )
 
@@ -79,6 +91,33 @@ class ArgonHttpDispatcher:
 
         if upper_method == "POST" and path == "/api/v1/argon/policies/rollback":
             return self._handle_post_rollback(body_bytes)
+
+        if upper_method == "POST" and path == "/api/v1/argon/policies/publish":
+            return self._handle_post_policy_publish(body_bytes)
+
+        if upper_method == "POST" and path == "/api/v1/argon/recovery/plan":
+            return self._handle_recovery_plan(body_bytes)
+
+        if upper_method == "POST" and path == "/api/v1/argon/recovery/execute":
+            return self._handle_recovery_execute(body_bytes)
+
+        if upper_method == "GET" and path == "/api/v1/argon/recovery/ledger":
+            incident_id = query.get("incident_id", [None])[0]
+            limit = int(query.get("limit", ["50"])[0])
+            view = self.pipeline.recovery_ledger_view(incident_id=incident_id, limit=max(1, min(limit, 500)))
+            return HTTPStatus.OK.value, view
+
+        if upper_method == "GET" and path == "/api/v1/argon/warnings":
+            incident_id = query.get("incident_id", [""])[0]
+            if not incident_id:
+                return HTTPStatus.BAD_REQUEST.value, {"error": "missing_incident_id"}
+            segment_id = query.get("segment_id", [None])[0]
+            level = query.get("level", [None])[0]
+            limit = int(query.get("limit", ["5000"])[0])
+            warnings = self.pipeline.recovery_warnings_view(
+                incident_id, segment_id=segment_id, level=level, limit=max(1, min(limit, 5000))
+            )
+            return HTTPStatus.OK.value, {"incident_id": incident_id, "count": len(warnings), "warnings": warnings}
 
         return HTTPStatus.NOT_FOUND.value, {
             "error": "not_found",
@@ -160,6 +199,70 @@ class ArgonHttpDispatcher:
             return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_request", "detail": str(exc)}
         except LedgerError as exc:
             return HTTPStatus.NOT_FOUND.value, {"error": "rollback_target_not_found", "detail": str(exc)}
+
+    def _parse_recovery_request(self, body_bytes: bytes) -> RecoveryRequest:
+        payload = self._parse_json_body(body_bytes)
+        return RecoveryRequest.from_dict(payload)
+
+    def _handle_post_policy_publish(self, body_bytes: bytes) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_json_body(body_bytes)
+            if "rule_version" not in payload:
+                return HTTPStatus.BAD_REQUEST.value, {"error": "missing_rule_version"}
+            state = self.pipeline.get_state()
+            expected = payload.get("expected_revision", state.revision)
+            fields = {f.name for f in DistillPolicySnapshot.__dataclass_fields__.values()}
+            policy = DistillPolicySnapshot(**{k: v for k, v in payload.items() if k in fields})
+            new_state = self.pipeline.publish_policy(policy, expected_revision=int(expected))
+            return HTTPStatus.OK.value, {
+                "revision": new_state.revision,
+                "rule_version": new_state.active_policy.rule_version,
+                "active_policy": new_state.active_policy.to_dict(),
+                "weights": list(new_state.weights),
+                "bias": new_state.bias,
+                "step_count": new_state.step_count,
+            }
+        except (json.JSONDecodeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_request", "detail": str(exc)}
+        except (RevisionConflictError, PolicyVersionError) as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "ledger_conflict", "detail": str(exc)}
+        except LedgerError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "ledger_error", "detail": str(exc)}
+
+    def _handle_recovery_plan(self, body_bytes: bytes) -> tuple[int, dict[str, Any]]:
+        try:
+            request = self._parse_recovery_request(body_bytes)
+            plan = self.pipeline.recovery_plan(request)
+            return HTTPStatus.OK.value, plan.to_dict()
+        except json.JSONDecodeError as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_json", "detail": str(exc)}
+        except RecoveryRequestError as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_recovery_request", "detail": str(exc)}
+        except (WindowBoundaryError, IntakeValidationError) as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY.value, {"error": "intake_validation_error", "detail": str(exc)}
+        except (RevisionConflictError, PolicyVersionError) as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "ledger_conflict", "detail": str(exc)}
+
+    def _handle_recovery_execute(self, body_bytes: bytes) -> tuple[int, dict[str, Any]]:
+        try:
+            request = self._parse_recovery_request(body_bytes)
+            report = self.pipeline.recover_incident(request)
+            code = HTTPStatus.OK.value
+            return code, report.to_dict()
+        except json.JSONDecodeError as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_json", "detail": str(exc)}
+        except RecoveryRequestError as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_recovery_request", "detail": str(exc)}
+        except RecoveryNoHealthySegmentError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY.value, {"error": "no_healthy_segment", "detail": str(exc)}
+        except (WindowBoundaryError, IntakeValidationError) as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY.value, {"error": "intake_validation_error", "detail": str(exc)}
+        except RecoveryIdempotencyMismatchError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "idempotency_mismatch", "detail": str(exc)}
+        except (FrozenBatchError, RevisionConflictError, PolicyVersionError, IdempotencyMismatchError) as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "ledger_conflict", "detail": str(exc)}
+        except LedgerError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "ledger_error", "detail": str(exc)}
 
 
 def create_http_server(

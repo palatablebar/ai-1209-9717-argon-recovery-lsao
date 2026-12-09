@@ -47,6 +47,51 @@ class ArgonColumnPipeline:
         self._last_accumulator = None
         return outcome
 
+    def recover_incident(self, request: Any) -> Any:
+        """Run the incident recovery ledger + corrected warnings (lazy facade).
+
+        See :mod:`argon_col_purity.argon_recovery` for the request contract and
+        the health/comparability-driven topology selection.  The orchestrator is
+        cached on the pipeline so the recovery book shares the WAL connection.
+        """
+        from argon_col_purity.argon_recovery import RecoveryOrchestrator
+
+        orchestrator = getattr(self, "_recovery_orchestrator", None)
+        if orchestrator is None:
+            orchestrator = RecoveryOrchestrator(self)
+            self._recovery_orchestrator = orchestrator
+        return orchestrator.recover(request)
+
+    def recovery_plan(self, request: Any) -> Any:
+        """Dry-run the recovery health/comparability plan without writing."""
+        from argon_col_purity.argon_recovery import RecoveryOrchestrator
+
+        orchestrator = getattr(self, "_recovery_orchestrator", None)
+        if orchestrator is None:
+            orchestrator = RecoveryOrchestrator(self)
+            self._recovery_orchestrator = orchestrator
+        return orchestrator.plan(request)
+
+    def recovery_ledger_view(self, incident_id: str | None = None, limit: int = 50) -> dict[str, object]:
+        from argon_col_purity.argon_recovery import RecoveryOrchestrator
+
+        orchestrator = getattr(self, "_recovery_orchestrator", None)
+        if orchestrator is None:
+            orchestrator = RecoveryOrchestrator(self)
+            self._recovery_orchestrator = orchestrator
+        return orchestrator.ledger_view(incident_id=incident_id, limit=limit)
+
+    def recovery_warnings_view(
+        self, incident_id: str, segment_id: str | None = None, level: str | None = None, limit: int = 5000
+    ) -> list[dict[str, object]]:
+        from argon_col_purity.argon_recovery import RecoveryOrchestrator
+
+        orchestrator = getattr(self, "_recovery_orchestrator", None)
+        if orchestrator is None:
+            orchestrator = RecoveryOrchestrator(self)
+            self._recovery_orchestrator = orchestrator
+        return orchestrator.list_warnings(incident_id, segment_id=segment_id, level=level, limit=limit)
+
     def get_audit_view(self, limit: int = 50) -> AuditSnapshotView:
         state = self.ledger.get_state()
         return AuditSnapshotView(

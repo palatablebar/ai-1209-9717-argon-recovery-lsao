@@ -13,6 +13,7 @@ from .argon_replay_bench import (
     run_linear_benchmark,
     verify_five_way_parity,
 )
+from .argon_recovery import RecoveryRequest, run_recovery_demo
 from .cryo_tray_intake import WindowBounds
 from .http_api import create_http_server
 from .tray_audit_view import ArgonColumnPipeline
@@ -78,6 +79,52 @@ def run_demo_command(db_path: str = ":memory:") -> dict[str, object]:
         pipeline.close()
 
 
+def run_recover_command(args: argparse.Namespace) -> dict[str, object]:
+    """Deliver the recovery ledger and corrected warnings via the CLI entry."""
+    if getattr(args, "scenario", None):
+        scenario_path = Path(args.scenario)
+        payload = json.loads(scenario_path.read_text(encoding="utf-8"))
+        request = RecoveryRequest.from_dict(payload)
+        out_dir = Path(args.out_dir or "recovery_out")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        db_path = args.db_path or str(out_dir / "argon_recovery.sqlite3")
+        pipeline = ArgonColumnPipeline(db_path=db_path, config_path=_default_config_path())
+        try:
+            report = pipeline.recover_incident(request)
+            result: dict[str, object] = {
+                "command": "recover",
+                "mode": "scenario",
+                "scenario_file": str(scenario_path),
+                "report": report.to_dict(),
+                "artifact_paths": {
+                    "recovery_ledger_json": str(out_dir / "recovery_ledger.json"),
+                    "recovery_warnings_json": str(out_dir / "recovery_warnings.json"),
+                    "ledger_sqlite": db_path,
+                },
+            }
+            (out_dir / "recovery_ledger.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (out_dir / "recovery_warnings.json").write_text(
+                json.dumps(report.warnings.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            return result
+        finally:
+            pipeline.close()
+
+    result = run_recovery_demo(
+        out_dir=args.out_dir or "recovery_out",
+        db_path=args.db_path,
+        strategy=args.strategy,
+        seed=args.seed,
+        config_path=_default_config_path(),
+        measure_perf=not args.no_perf,
+    )
+    payload = result.payload
+    result.close()
+    return payload
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argon_col_purity",
@@ -92,6 +139,22 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=50, help="Micro-batch size")
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Run adversarial numerical & WAL fault replay")
+
+    recover_p = sub.add_parser(
+        "recover",
+        aliases=["recovery"],
+        help="Recover an analyzer-drift incident: isolate wrong batches, rebuild the recovery ledger and recompute tray warnings",
+    )
+    recover_p.add_argument("--demo", action="store_true", help="Run the built-in seven-shift drift/withdrawal scenario (default)")
+    recover_p.add_argument("--scenario", help="Path to a JSON recovery request with timeline segments and records")
+    recover_p.add_argument("--out-dir", default="recovery_out", help="Directory for recovery ledger/warning JSON and SQLite book")
+    recover_p.add_argument("--db-path", default=None, help="SQLite database path (default: <out-dir>/argon_recovery.sqlite3)")
+    recover_p.add_argument(
+        "--strategy", choices=["auto", "segment_stream", "tower_replay"], default="auto",
+        help="Recovery topology; auto selects from health and operating-condition comparability",
+    )
+    recover_p.add_argument("--seed", type=int, default=2611, help="Deterministic scenario seed")
+    recover_p.add_argument("--no-perf", action="store_true", help="Skip the thousand-readings 2x performance budget measurement")
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind address")
@@ -118,6 +181,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = run_fault_replay_suite()
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0 if report.passed else 1
+
+    if args.command in ("recover", "recovery"):
+        result = run_recover_command(args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        checks = result.get("checks")
+        if not isinstance(checks, dict):
+            checks = (result.get("report") or {}).get("checks", {}) if isinstance(result.get("report"), dict) else {}
+        all_checks_ok = all(bool(v) for v in checks.values()) if isinstance(checks, dict) and checks else True
+        status_ok = result.get("demo_status", "ok") in ("ok", "ok_cached")
+        return 0 if (all_checks_ok and status_ok) else 1
 
     if args.command == "serve":
         server, _, pipeline = create_http_server(

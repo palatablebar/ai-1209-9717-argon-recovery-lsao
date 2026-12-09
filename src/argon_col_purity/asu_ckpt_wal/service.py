@@ -57,6 +57,36 @@ class AsuCheckpointLedger:
     def _now_ms(self) -> int:
         return int(time.time() * 1000)
 
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Shared SQLite connection used by companion recovery books."""
+        return self._conn
+
+    def run_transaction(self, fn):
+        """Run ``fn`` inside the same BEGIN IMMEDIATE transaction discipline."""
+        return self._run_tx(fn)
+
+    def get_commit_receipt_by_key(self, idempotency_key: str) -> CommitReceipt | None:
+        """Return the cached receipt for an old voucher without digest enforcement.
+
+        Used by recovery replay evidence: rerunning an old voucher must observe
+        the original posting instead of creating a second ledger entry.
+        """
+        row = self._conn.execute(
+            "SELECT payload_digest, receipt_json FROM batch_commits WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        cached = json.loads(row["receipt_json"])
+        return CommitReceipt(
+            committed=bool(cached["committed"]), deduplicated=True,
+            revision=int(cached["revision"]), rule_version=str(cached["rule_version"]),
+            batch_id=str(cached["batch_id"]), status=str(cached["status"]),
+            weights=tuple(float(x) for x in cached["weights"]),
+            bias=float(cached["bias"]), step_count=int(cached["step_count"]),
+        )
+
     def _run_tx(self, fn):
         self._conn.execute("BEGIN IMMEDIATE")
         try:

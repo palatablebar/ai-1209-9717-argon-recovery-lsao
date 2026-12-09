@@ -14,4 +14,4 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；事故恢复与新预警演练使用 `PYTHONPATH=src python3 -m argon_col_purity.cli recover --demo`（产物写入 `recovery_out/`，可用 `--scenario` 接入外部 JSON、`--strategy` 强制拓扑、`--no-perf` 跳过性能预算）。启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
